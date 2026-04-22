@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>クリーニング納品表 自動転記プロトタイプ</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 0; background: #f6f7fb; color: #222; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
+    .card { background: #fff; border-radius: 16px; padding: 18px; box-shadow: 0 6px 22px rgba(0,0,0,0.08); margin-bottom: 16px; }
+    h1, h2 { margin: 0 0 12px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .row > * { flex: 1 1 220px; }
+    input[type="file"], button, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid #ccc; }
+    button { background: #1f6feb; color: white; border: none; font-weight: 700; cursor: pointer; }
+    button:disabled { background: #97b6ea; cursor: wait; }
+    textarea { width: 100%; min-height: 140px; border-radius: 10px; border: 1px solid #ccc; padding: 10px; box-sizing: border-box; }
+    canvas, img.preview { width: 100%; max-width: 100%; border: 1px solid #ddd; border-radius: 10px; background: white; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background: #f0f3f9; }
+    .ok { color: #0a7a33; font-weight: 700; }
+    .warn { color: #b05a00; font-weight: 700; }
+    .small { font-size: 12px; color: #555; }
+    .pill { display: inline-block; padding: 4px 8px; background: #eef3ff; border-radius: 999px; margin-right: 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>クリーニング納品表 自動転記</h1>
+      <p>画像をアップすると、右下のクリーニング欄から <strong>日付・品名・数量</strong> を抽出し、Excel に出力します。</p>
+      <div class="row">
+        <div>
+          <label>伝票画像</label>
+          <input id="imageInput" type="file" accept="image/*" capture="environment" />
+        </div>
+        <div>
+          <label>対象月</label>
+          <select id="targetMonth">
+            <option value="4">4月</option>
+            <option value="5">5月</option>
+            <option value="6">6月</option>
+            <option value="7">7月</option>
+            <option value="8">8月</option>
+            <option value="9">9月</option>
+            <option value="10">10月</option>
+            <option value="11">11月</option>
+            <option value="12">12月</option>
+            <option value="1">1月</option>
+            <option value="2">2月</option>
+            <option value="3">3月</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <div><button id="processBtn">OCRして確認する</button></div>
+        <div><button id="downloadBtn" disabled>Excelをダウンロード</button></div>
+      </div>
+      <p class="small">この試作品は <strong>右下 40% × 下 55%</strong> をクリーニング欄として切り出します。伝票の撮り方が固定なら精度が上がります。</p>
+    </div>
+
+    <div class="card">
+      <h2>プレビュー</h2>
+      <img id="preview" class="preview" alt="preview" />
+      <p class="small">元画像</p>
+      <canvas id="cropCanvas"></canvas>
+      <p class="small">OCR対象の切り出し領域</p>
+    </div>
+
+    <div class="card">
+      <h2>OCR結果</h2>
+      <div id="status" class="small">まだ処理していません。</div>
+      <textarea id="ocrText" placeholder="OCRの生テキストがここに出ます"></textarea>
+    </div>
+
+    <div class="card">
+      <h2>抽出結果</h2>
+      <div id="resultMeta"></div>
+      <table>
+        <thead>
+          <tr><th>品名</th><th>数量</th><th>信頼度メモ</th></tr>
+        </thead>
+        <tbody id="resultBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const PRODUCT_MASTER = [
+      "包布",
+      "シーツ",
+      "枕カバー",
+      "防水シーツ",
+      "バスタオル",
+      "フェイスタオル",
+      "おしぼりタオル",
+      "1/2タオル",
+      "肌掛布団(上)",
+      "肌掛布団(下)",
+      "ベッドパット",
+      "枕",
+      "防水シーツ(全面)",
+      "肌掛布団(綿)",
+      "クッションカバー"
+    ];
+
+    const PRODUCT_ALIASES = {
+      "おしぼり": "おしぼりタオル",
+      "おしぼりタオル": "おしぼりタオル",
+      "ベッドパッド": "ベッドパット",
+      "ベッドパット": "ベッドパット",
+      "フェイスタオル": "フェイスタオル",
+      "バスタオル": "バスタオル",
+      "包布": "包布",
+      "シーツ": "シーツ",
+      "枕カバー": "枕カバー",
+      "防水シーツ": "防水シーツ",
+      "1/2タオル": "1/2タオル",
+      "肌掛布団(上)": "肌掛布団(上)",
+      "肌掛布団(下)": "肌掛布団(下)",
+      "枕": "枕",
+      "防水シーツ(全面)": "防水シーツ(全面)",
+      "肌掛布団(綿)": "肌掛布団(綿)",
+      "クッションカバー": "クッションカバー"
+    };
+
+    const state = {
+      file: null,
+      image: null,
+      croppedCanvas: null,
+      extractedDate: null,
+      extractedItems: [],
+      workbookData: null
+    };
+
+    const imageInput = document.getElementById('imageInput');
+    const processBtn = document.getElementById('processBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const preview = document.getElementById('preview');
+    const cropCanvas = document.getElementById('cropCanvas');
+    const statusEl = document.getElementById('status');
+    const ocrText = document.getElementById('ocrText');
+    const resultMeta = document.getElementById('resultMeta');
+    const resultBody = document.getElementById('resultBody');
+    const targetMonth = document.getElementById('targetMonth');
+
+    imageInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      state.file = file;
+      const url = URL.createObjectURL(file);
+      preview.src = url;
+      const img = new Image();
+      img.onload = () => { state.image = img; drawCrop(); };
+      img.src = url;
+    });
+
+    function drawCrop() {
+      if (!state.image) return;
+      const img = state.image;
+      const sx = Math.floor(img.width * 0.52);
+      const sy = Math.floor(img.height * 0.40);
+      const sw = Math.floor(img.width * 0.44);
+      const sh = Math.floor(img.height * 0.56);
+
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      const ctx = cropCanvas.getContext('2d');
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const imageData = ctx.getImageData(0, 0, sw, sh);
+      const d = imageData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const gray = 0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2];
+        const v = gray > 180 ? 255 : 0;
+        d[i] = d[i+1] = d[i+2] = v;
+      }
+      ctx.putImageData(imageData, 0, 0);
+      state.croppedCanvas = cropCanvas;
+    }
+
+    processBtn.addEventListener('click', async () => {
+      if (!state.image) {
+        alert('先に画像を選んでください。');
+        return;
+      }
+      processBtn.disabled = true;
+      downloadBtn.disabled = true;
+      statusEl.textContent = 'OCR中です。少し待ってください…';
+      resultBody.innerHTML = '';
+      resultMeta.innerHTML = '';
+
+      try {
+        drawCrop();
+        const dateText = await runOCR(state.image, 'jpn');
+        const cropText = await runOCR(state.croppedCanvas, 'jpn');
+        ocrText.value = '--- 全体から拾った日付候補 ---\n' + dateText + '\n\n--- 切り出し領域 ---\n' + cropText;
+
+        state.extractedDate = extractJapaneseDate(dateText);
+        state.extractedItems = extractItems(cropText);
+        renderResults();
+        buildWorkbookData();
+        downloadBtn.disabled = false;
+        statusEl.textContent = 'OCRが終わりました。内容を確認してからExcelを出力できます。';
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = 'エラーが発生しました: ' + err.message;
+      } finally {
+        processBtn.disabled = false;
+      }
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      if (!state.workbookData) return;
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet(state.workbookData);
+      XLSX.utils.book_append_sheet(wb, ws, '明細表');
+      XLSX.writeFile(wb, 'cleaning_report.xlsx');
+    });
+
+    async function runOCR(source, lang) {
+      const { data } = await Tesseract.recognize(source, lang, {
+        logger: (m) => {
+          if (m.status === 'recognizing text') {
+            statusEl.textContent = `OCR中: ${Math.round((m.progress || 0) * 100)}%`;
+          }
+        }
+      });
+      return data.text || '';
+    }
+
+    function extractJapaneseDate(text) {
+      const m = text.match(/令和\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日/);
+      if (!m) return null;
+      return { eraYear: Number(m[1]), month: Number(m[2]), day: Number(m[3]) };
+    }
+
+    function normalizeDigits(s) {
+      return s
+        .replace(/[OＯo]/g, '0')
+        .replace(/[IIl｜]/g, '1')
+        .replace(/[ＢB]/g, '8')
+        .replace(/[SＳ]/g, '5')
+        .replace(/[^0-9]/g, '');
+    }
+
+    function normalizeLine(line) {
+      return line
+        .replace(/[\[\]【】]/g, '')
+        .replace(/kg入り/g, '')
+        .replace(/枚|個|本|袋|箱/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function mapProductName(raw) {
+      const cleaned = raw.replace(/[0-9]/g, '').trim();
+      if (PRODUCT_ALIASES[cleaned]) return { name: PRODUCT_ALIASES[cleaned], note: '別名一致' };
+      for (const p of PRODUCT_MASTER) {
+        if (cleaned.includes(p) || p.includes(cleaned)) return { name: p, note: '部分一致' };
+      }
+      return { name: raw, note: '未確定' };
+    }
+
+    function extractItems(text) {
+      const lines = text.split('\n').map(normalizeLine).filter(Boolean);
+      const items = [];
+      for (const line of lines) {
+        const numMatch = line.match(/(\d{1,4}|[OＯoIIl｜ＢBSＳ0-9]{1,4})\s*$/);
+        if (!numMatch) continue;
+        const qty = Number(normalizeDigits(numMatch[1]));
+        if (!qty) continue;
+        const rawName = line.slice(0, numMatch.index).trim();
+        if (!rawName) continue;
+        const mapped = mapProductName(rawName);
+        items.push({ rawName, name: mapped.name, qty, note: mapped.note + (mapped.name === rawName ? '' : ' / ' + rawName) });
+      }
+
+      const merged = new Map();
+      for (const item of items) {
+        const key = item.name;
+        if (!merged.has(key)) merged.set(key, { ...item });
+        else merged.get(key).qty += item.qty;
+      }
+      return Array.from(merged.values());
+    }
+
+    function renderResults() {
+      resultBody.innerHTML = '';
+      if (state.extractedDate) {
+        resultMeta.innerHTML = `<span class="pill">日付: 令和${state.extractedDate.eraYear}年${state.extractedDate.month}月${state.extractedDate.day}日</span>`;
+      } else {
+        resultMeta.innerHTML = `<span class="pill warn">日付を特定できませんでした</span>`;
+      }
+
+      if (!state.extractedItems.length) {
+        resultBody.innerHTML = '<tr><td colspan="3">抽出できた品目がありません。</td></tr>';
+        return;
+      }
+
+      for (const item of state.extractedItems) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${escapeHtml(item.name)}</td><td>${item.qty}</td><td>${escapeHtml(item.note)}</td>`;
+        resultBody.appendChild(tr);
+      }
+    }
+
+    function buildWorkbookData() {
+      const month = Number(targetMonth.value);
+      const daysInMonth = 31;
+      const header = ['品名/日付'];
+      for (let d = 1; d <= daysInMonth; d++) header.push(`${month}/${d}`);
+      header.push('合計');
+
+      const rows = [header];
+      const itemMap = new Map(state.extractedItems.map(v => [v.name, v.qty]));
+      const targetDay = state.extractedDate?.day ?? null;
+
+      for (const product of PRODUCT_MASTER) {
+        const row = [product];
+        let total = 0;
+        for (let d = 1; d <= daysInMonth; d++) {
+          const v = (targetDay === d && itemMap.has(product)) ? itemMap.get(product) : 0;
+          row.push(v);
+          total += v;
+        }
+        row.push(total);
+        rows.push(row);
+      }
+
+      state.workbookData = rows;
+    }
+
+    function escapeHtml(s) {
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+  </script>
+</body>
+</html>
