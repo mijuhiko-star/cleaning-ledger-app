@@ -13,7 +13,9 @@
     h1, h2, h3 { margin: 0 0 12px; }
     .row { display: flex; gap: 12px; flex-wrap: wrap; }
     .row > * { flex: 1 1 220px; }
-    input[type="file"], button, select, input[type="number"] { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid #ccc; box-sizing: border-box; }
+    input[type="file"], button, select, input[type="number"] {
+      width: 100%; padding: 10px; border-radius: 10px; border: 1px solid #ccc; box-sizing: border-box;
+    }
     button { background: #1f6feb; color: white; border: none; font-weight: 700; cursor: pointer; }
     button.secondary { background: #4c7c47; }
     button:disabled { background: #97b6ea; cursor: wait; }
@@ -22,8 +24,6 @@
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
     th { background: #f0f3f9; }
-    .ok { color: #0a7a33; font-weight: 700; }
-    .warn { color: #b05a00; font-weight: 700; }
     .small { font-size: 12px; color: #555; }
     .pill { display: inline-block; padding: 4px 8px; background: #eef3ff; border-radius: 999px; margin-right: 6px; margin-bottom: 6px; font-size: 12px; }
     .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
@@ -39,6 +39,7 @@
       <div class="hint small">
         最初は <strong>日付を手入力</strong> にして使うのがおすすめです。OCRで日付が取れなくても、手入力した日付で正しく転記できます。
       </div>
+
       <div class="row" style="margin-top:12px;">
         <div>
           <label>伝票画像</label>
@@ -57,6 +58,7 @@
           </select>
         </div>
       </div>
+
       <div class="row" style="margin-top:12px;">
         <div>
           <label>手入力の日</label>
@@ -79,11 +81,13 @@
           <input id="cropH" type="number" min="1" max="100" step="1" value="46" />
         </div>
       </div>
+
       <div class="row" style="margin-top:12px;">
         <div><button id="previewCropBtn" class="secondary">切り出しを更新</button></div>
         <div><button id="processBtn">OCRして確認する</button></div>
         <div><button id="downloadBtn" disabled>Excelをダウンロード</button></div>
       </div>
+
       <p class="small">コツ: 伝票は机の上で、影が入らないように、できるだけまっすぐ撮ってください。</p>
     </div>
 
@@ -95,7 +99,7 @@
       <div class="card">
         <h2>OCR対象の切り出し画像</h2>
         <canvas id="cropCanvas"></canvas>
-        <p class="small">ここに品名と数量が見えていればOKです。真っ黒なら切り出し位置か前処理が悪いです。</p>
+        <p class="small">ここに品名と数量が見えていればOKです。</p>
       </div>
     </div>
 
@@ -168,9 +172,7 @@
       croppedCanvas: null,
       extractedDate: null,
       extractedItems: [],
-      workbookData: null,
-      rawDateText: '',
-      rawCropText: ''
+      workbookData: null
     };
 
     const imageInput = document.getElementById('imageInput');
@@ -241,13 +243,12 @@
       ctx.clearRect(0, 0, sw, sh);
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
 
-      // 軽めの前処理。真っ黒事故を避けるため二値化はしない。
       const imageData = ctx.getImageData(0, 0, sw, sh);
       const d = imageData.data;
       for (let i = 0; i < d.length; i += 4) {
         const r = d[i], g = d[i + 1], b = d[i + 2];
         let gray = 0.299 * r + 0.587 * g + 0.114 * b;
-        gray = (gray - 128) * 1.15 + 128; // 軽いコントラスト補正
+        gray = (gray - 128) * 1.15 + 128;
         gray = Math.max(0, Math.min(255, gray));
         d[i] = d[i + 1] = d[i + 2] = gray;
       }
@@ -270,8 +271,7 @@
       try {
         const dateText = await runOCR(state.image, 'jpn');
         const cropText = await runOCR(state.croppedCanvas, 'jpn');
-        state.rawDateText = dateText;
-        state.rawCropText = cropText;
+
         ocrText.value = '--- 全体から拾った日付候補 ---\n' + dateText + '\n\n--- 切り出し領域 ---\n' + cropText;
 
         const ocrDate = extractJapaneseDate(dateText);
@@ -279,6 +279,7 @@
         state.extractedItems = extractItems(cropText);
         renderResults(ocrDate);
         buildWorkbookData();
+
         downloadBtn.disabled = false;
         statusEl.textContent = 'OCRが終わりました。内容を確認してからExcelを出力できます。';
       } catch (err) {
@@ -298,14 +299,72 @@
     });
 
     async function runOCR(source, lang) {
-      const { data } = await Tesseract.recognize(source, lang, {
+      const worker = await Tesseract.createWorker(lang, 1, {
         logger: (m) => {
           if (m.status === 'recognizing text') {
             statusEl.textContent = `OCR中: ${Math.round((m.progress || 0) * 100)}%`;
           }
         }
       });
-      return data.text || '';
+
+      async function recognizeOne(canvasLike, psm) {
+        await worker.setParameters({
+          tessedit_pageseg_mode: String(psm),
+          preserve_interword_spaces: '1'
+        });
+        const { data } = await worker.recognize(canvasLike);
+        return data?.text || '';
+      }
+
+      const variants = [];
+      variants.push(source);
+
+      const enlarged = document.createElement('canvas');
+      const w = source.width || source.naturalWidth;
+      const h = source.height || source.naturalHeight;
+      enlarged.width = w * 2;
+      enlarged.height = h * 2;
+      const ectx = enlarged.getContext('2d');
+      ectx.drawImage(source, 0, 0, enlarged.width, enlarged.height);
+      let img = ectx.getImageData(0, 0, enlarged.width, enlarged.height);
+      let d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        let gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        gray = (gray - 128) * 1.25 + 128;
+        gray = Math.max(0, Math.min(255, gray));
+        d[i] = d[i + 1] = d[i + 2] = gray;
+      }
+      ectx.putImageData(img, 0, 0);
+      variants.push(enlarged);
+
+      const binary = document.createElement('canvas');
+      binary.width = enlarged.width;
+      binary.height = enlarged.height;
+      const bctx = binary.getContext('2d');
+      bctx.drawImage(enlarged, 0, 0);
+      img = bctx.getImageData(0, 0, binary.width, binary.height);
+      d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const v = d[i] > 185 ? 255 : 0;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+      bctx.putImageData(img, 0, 0);
+      variants.push(binary);
+
+      const psms = [6, 11];
+      let bestText = '';
+
+      for (const variant of variants) {
+        for (const psm of psms) {
+          const text = await recognizeOne(variant, psm);
+          if (text && text.replace(/\s/g, '').length > bestText.replace(/\s/g, '').length) {
+            bestText = text;
+          }
+        }
+      }
+
+      await worker.terminate();
+      return bestText;
     }
 
     function extractJapaneseDate(text) {
@@ -320,10 +379,10 @@
         /(\d{1,2})年(\d{1,2})月(\d{1,2})日/
       ];
 
-      for (const p of patterns) {
-        const m = normalized.match(p);
+      for (let i = 0; i < patterns.length; i++) {
+        const m = normalized.match(patterns[i]);
         if (m) {
-          if (p === patterns[0]) {
+          if (i === 0) {
             return { eraYear: Number(m[1]), month: Number(m[2]), day: Number(m[3]), source: 'ocr' };
           }
           return { eraYear: null, month: Number(m[1]), day: Number(m[2]), source: 'ocr-loose' };
@@ -402,6 +461,7 @@
     function extractItems(text) {
       const lines = text.split('\n').map(normalizeLine).filter(Boolean);
       const items = [];
+
       for (const line of lines) {
         const numMatch = line.match(/(\d{1,4}|[OＯoIl｜ＢBSＳ0-9]{1,4})\s*$/);
         if (!numMatch) continue;
@@ -422,12 +482,55 @@
         });
       }
 
+      for (let i = 0; i < lines.length; i++) {
+        const current = lines[i];
+        const mapped = mapProductName(current);
+        if (!PRODUCT_MASTER.includes(mapped.name)) continue;
+
+        let qty = null;
+
+        const sameLineMatches = current.match(/(\d{1,4}|[OＯoIl｜ＢBSＳ0-9]{1,4})/g);
+        if (sameLineMatches) {
+          const nums = sameLineMatches
+            .map(normalizeDigits)
+            .filter(Boolean)
+            .map(Number)
+            .filter(n => n > 0);
+          if (nums.length) qty = nums[nums.length - 1];
+        }
+
+        if (!qty) {
+          for (let j = i + 1; j <= Math.min(i + 2, lines.length - 1); j++) {
+            const found = lines[j].match(/(\d{1,4}|[OＯoIl｜ＢBSＳ0-9]{1,4})/g);
+            if (!found) continue;
+            const nums = found
+              .map(normalizeDigits)
+              .filter(Boolean)
+              .map(Number)
+              .filter(n => n > 0);
+            if (nums.length) {
+              qty = nums[0];
+              break;
+            }
+          }
+        }
+
+        if (qty) {
+          items.push({
+            rawName: current,
+            name: mapped.name,
+            qty,
+            note: '固定帳票補助抽出'
+          });
+        }
+      }
+
       const merged = new Map();
       for (const item of items) {
         const key = item.name;
         if (!PRODUCT_MASTER.includes(item.name)) continue;
         if (!merged.has(key)) merged.set(key, { ...item });
-        else merged.get(key).qty += item.qty;
+        else merged.get(key).qty = Math.max(merged.get(key).qty, item.qty);
       }
       return Array.from(merged.values());
     }
@@ -439,7 +542,7 @@
         meta.push(`<span class="pill">使用日付: ${state.extractedDate.month}/${state.extractedDate.day}</span>`);
         meta.push(`<span class="pill">日付ソース: ${escapeHtml(state.extractedDate.source)}</span>`);
       } else {
-        meta.push('<span class="pill warn">日付を特定できませんでした</span>');
+        meta.push('<span class="pill">日付を特定できませんでした</span>');
       }
       if (ocrDate) {
         meta.push(`<span class="pill">OCR日付候補: ${ocrDate.month}/${ocrDate.day}</span>`);
@@ -480,6 +583,7 @@
         row.push(total);
         rows.push(row);
       }
+
       state.workbookData = rows;
     }
 
